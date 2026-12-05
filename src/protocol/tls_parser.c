@@ -195,13 +195,16 @@ static enum vane_probe_result parse_single_record(const uint8_t *data, size_t le
     if (data[0] != TLS_CONTENT_HANDSHAKE) return VANE_PROBE_NOT_PROTOCOL;
     if (data[1] != 3U || data[2] > 4U) return VANE_PROBE_NOT_PROTOCOL;
     size_t payload_len = (size_t)((uint16_t)data[3] << 8 | data[4]);
-    if (!need(len, TLS_HEADER_LEN, payload_len)) return VANE_PROBE_NEED_MORE;
-    if (payload_len < 4U) return VANE_PROBE_NEED_MORE;
     const uint8_t *payload = data + TLS_HEADER_LEN;
-    if (payload[0] != TLS_HANDSHAKE_CLIENT_HELLO) {
+    // The first handshake byte can disprove the candidate before the
+    // advertised record length arrives, including on a Snell prefix collision.
+    if (payload_len != 0U && len > TLS_HEADER_LEN &&
+        payload[0] != TLS_HANDSHAKE_CLIENT_HELLO) {
         vane_error_set(err, "TLS handshake is not ClientHello");
         return VANE_PROBE_MALFORMED;
     }
+    if (!need(len, TLS_HEADER_LEN, payload_len) || payload_len < 4U)
+        return VANE_PROBE_NEED_MORE;
     size_t handshake_len = (size_t)payload[1] << 16 | (size_t)payload[2] << 8 | payload[3];
     if (handshake_len > VANE_TLS_HANDSHAKE_MAX_SIZE - 4U) {
         vane_error_set(err, "TLS ClientHello exceeds probe limit");

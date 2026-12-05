@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.10
+
+- Drain bytes already queued on a failed TCP socket across relay buffer limits (`EPOLLERR` / write failure), then finish the surviving write half while keeping the surviving read half bounded until its peer closes or the half-close idle timeout expires.
+- Select the configured TCP fallback as soon as the bytes disprove a suspected ClientHello (including `VANE_PROBE_MALFORMED` before the declared TLS record length arrives), preventing random prefix collisions on encrypted non-TLS protocols such as Snell.
+
 ## 0.2.9
 
 ### UDP / QUIC PMTU fidelity

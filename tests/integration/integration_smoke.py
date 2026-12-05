@@ -890,10 +890,11 @@ def test_probe_limit(binary: str) -> None:
 
         client = socket.create_connection(("127.0.0.1", public_port), timeout=1.0)
         client.settimeout(1.0)
-        # TLS-looking, deliberately incomplete record larger than the configured
-        # 64 KiB probe limit. It must be closed, not forwarded through fallback,
-        # even though valid ClientHello probes may temporarily grow to that bound.
-        client.sendall(b"\x16\x03\x03\xff\xff" + b"X" * (70 * 1024))
+        # Keep a plausible ClientHello prefix while the TLS records overrun the
+        # 64 KiB probe budget. A different handshake type would select fallback.
+        record = b"\x16\x03\x03\x40\x00"
+        first = b"\x01\x00\xff\xfc" + b"X" * (16384 - 4)
+        client.sendall(record + first + (record + b"X" * 16384) * 3)
         try:
             client.shutdown(socket.SHUT_WR)
         except OSError as exc:

@@ -65,7 +65,7 @@ static void test_half_close_after_idle(void) {
     close(pair[0]);
 }
 
-static void test_probe_transition(bool proxy, bool tls) {
+static void test_probe_transition(bool proxy, bool tls, bool collision) {
     int backend = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
     struct sockaddr_in address = {
         .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
@@ -137,13 +137,22 @@ static void test_probe_transition(bool proxy, bool tls) {
         hello[47] = 1U;
         hello[48] = 1U;
         memcpy(data, hello, sizeof(hello));
+    } else if (collision) {
+        const uint8_t prefix[] = {0x16U, 3U, 3U, 0x40U, 0U, 'X'};
+        memcpy(data, prefix, sizeof(prefix));
     }
-    assert(send(client, data, sizeof(data), 0) == (ssize_t)sizeof(data));
+    const size_t first = collision ? 6U : sizeof(data);
+    assert(send(client, data, first, 0) == (ssize_t)first);
     struct epoll_event event;
     assert(epoll_wait(worker.epoll_fd, &event, 1, 100) == 1);
     assert(token_kind(event.data.u64) == TCP_EVENT_CLIENT);
     handle_client_event(&worker, 0U, event.events);
-    assert(connection.state != CONN_FREE);
+    assert(connection.state == CONN_CONNECTING || connection.state == CONN_RELAYING);
+    if (collision) {
+        // The route must be selected before the claimed TLS record arrives.
+        assert(send(client, data + first, sizeof(data) - first, 0) ==
+               (ssize_t)(sizeof(data) - first));
+    }
     size_t expected = sizeof(data) + (proxy ? 28U : 0U), received = 0U;
     int peer = -1;
     for (unsigned turn = 0U; turn < 20U && received < expected; turn++) {
@@ -158,8 +167,15 @@ static void test_probe_transition(bool proxy, bool tls) {
         if (peer >= 0) {
             uint8_t buffer[8192];
             ssize_t n;
-            while ((n = recv(peer, buffer, sizeof(buffer), 0)) > 0)
+            while ((n = recv(peer, buffer, sizeof(buffer), 0)) > 0) {
+                const size_t header = proxy ? 28U : 0U;
+                assert(received + (size_t)n <= expected);
+                size_t skip = received < header ? VANE_MIN(header - received, (size_t)n) : 0U;
+                if ((size_t)n > skip)
+                    assert(memcmp(buffer + skip, data + received + skip - header,
+                                  (size_t)n - skip) == 0);
                 received += (size_t)n;
+            }
         }
     }
     assert(received == expected);
@@ -173,16 +189,117 @@ static void test_probe_transition(bool proxy, bool tls) {
     vane_route_table_destroy(routes);
 }
 
+
+static void test_epollerr_drains_tail(bool client_failed) {
+    int failed[2], surviving[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, failed) == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, surviving) == 0);
+    int send_buffer = 4096;
+    assert(setsockopt(surviving[1], SOL_SOCKET, SO_SNDBUF, &send_buffer,
+                      sizeof(send_buffer)) == 0);
+
+    const uint8_t padding[256] = {0};
+    size_t queued = 0U;
+    ssize_t n;
+    while ((n = send(surviving[1], padding, sizeof(padding), 0)) > 0)
+        queued += (size_t)n;
+    assert(queued > 0U && n < 0 && errno == EAGAIN);
+
+    struct vane_runtime_config runtime = {.tcp_half_close_idle_timeout_ms = 60000U};
+    struct vane_worker_args args = {.runtime = &runtime};
+    const uint32_t interests = EPOLLIN | EPOLLRDHUP | EPOLLET;
+    struct tcp_connection conn = {
+        .state = CONN_RELAYING, .generation = 1U,
+        .client_fd = client_failed ? failed[1] : surviving[1],
+        .upstream_fd = client_failed ? surviving[1] : failed[1],
+        .client_events = interests, .upstream_events = interests,
+    };
+    uint32_t free_id = 0U;
+    struct tcp_worker worker = {
+        .args = &args, .epoll_fd = epoll_create1(EPOLL_CLOEXEC), .capacity = 1U,
+        .relay_max = 4U, .connections = &conn, .free_ids = &free_id,
+    };
+    assert(worker.epoll_fd >= 0);
+    assert(epoll_add(worker.epoll_fd, conn.client_fd, interests,
+                     event_token(TCP_EVENT_CLIENT, 0U, conn.generation)));
+    assert(epoll_add(worker.epoll_fd, conn.upstream_fd, interests,
+                     event_token(TCP_EVENT_UPSTREAM, 0U, conn.generation)));
+    buffer_init(&conn.c2u, worker.relay_max, NULL);
+    buffer_init(&conn.u2c, worker.relay_max, NULL);
+
+    struct io_buffer *tail = client_failed ? &conn.c2u : &conn.u2c;
+    const char payload[] = "tail-payload-preserved-across-epollerr";
+    assert(buffer_reserve_tail(tail, 2U));
+    memcpy(tail->data, payload, 2U);
+    tail->len = 2U;
+    assert(send(failed[0], payload + 2U, sizeof(payload) - 3U, 0) ==
+           (ssize_t)(sizeof(payload) - 3U));
+    assert(shutdown(failed[0], SHUT_WR) == 0);
+
+    if (client_failed) handle_client_event(&worker, 0U, EPOLLERR);
+    else handle_upstream_event(&worker, 0U, EPOLLERR);
+    assert(conn.state == CONN_RELAYING && tail->len == worker.relay_max);
+    assert((client_failed ? conn.client_fd : conn.upstream_fd) == failed[1]);
+
+    uint8_t bytes[256];
+    while (queued != 0U) {
+        n = recv(surviving[0], bytes, VANE_MIN(sizeof(bytes), queued), 0);
+        assert(n > 0 && memcmp(bytes, padding, (size_t)n) == 0);
+        queued -= (size_t)n;
+    }
+
+    char got[sizeof(payload)] = {0};
+    size_t received = 0U;
+    bool saw_fin = false;
+    for (unsigned turn = 0U; turn < 40U && conn.state != CONN_FREE; turn++) {
+        struct epoll_event events[2];
+        int count = epoll_wait(worker.epoll_fd, events, 2, 20);
+        assert(count >= 0);
+        for (int i = 0; i < count; i++) {
+            if (token_generation(events[i].data.u64) != conn.generation) continue;
+            if (token_kind(events[i].data.u64) == TCP_EVENT_CLIENT)
+                handle_client_event(&worker, 0U, events[i].events);
+            else handle_upstream_event(&worker, 0U, events[i].events);
+        }
+        if (saw_fin) continue;
+        while ((n = recv(surviving[0], got + received, sizeof(got) - received, 0)) > 0) {
+            received += (size_t)n;
+            assert(received < sizeof(got));
+        }
+        if (n == 0) {
+            assert(conn.state == CONN_RELAYING);
+            saw_fin = true;
+            // The worker stays open long enough to consume the peer's FIN,
+            // even if extra input arrives after the opposite direction ends.
+            assert(send(surviving[0], padding, sizeof(padding), 0) ==
+                   (ssize_t)sizeof(padding));
+            assert(shutdown(surviving[0], SHUT_WR) == 0);
+        } else {
+            assert(n < 0 && errno == EAGAIN);
+        }
+    }
+    assert(saw_fin && received == sizeof(payload) - 1U);
+    assert(memcmp(got, payload, received) == 0);
+    assert(conn.state == CONN_FREE);
+
+    close(worker.epoll_fd);
+    close(failed[0]);
+    close(surviving[0]);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "limit") == 0) test_buffer_limit();
     else {
         test_short_prefix();
-        test_probe_transition(false, false);
-        test_probe_transition(true, false);
-        test_probe_transition(false, true);
-        test_probe_transition(true, true);
+        test_probe_transition(false, false, false);
+        test_probe_transition(true, false, false);
+        test_probe_transition(false, true, false);
+        test_probe_transition(true, true, false);
+        test_probe_transition(false, false, true);
         test_buffer_limit();
         test_half_close_after_idle();
+        test_epollerr_drains_tail(false);
+        test_epollerr_drains_tail(true);
     }
     puts("TCP relay progress checks passed");
     return 0;

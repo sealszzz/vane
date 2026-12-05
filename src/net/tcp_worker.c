@@ -36,6 +36,12 @@ enum connection_state {
     CONN_RELAYING,
 };
 
+enum relay_failure {
+    RELAY_HEALTHY = 0,
+    RELAY_CLIENT_FAILED,
+    RELAY_UPSTREAM_FAILED,
+};
+
 enum prefix_class {
     PREFIX_NEED_MORE = 0,
     PREFIX_TLS_LIKE,
@@ -53,6 +59,7 @@ struct io_buffer {
 
 struct tcp_connection {
     enum connection_state state;
+    enum relay_failure failure;
     uint32_t generation;
     int client_fd;
     int upstream_fd;
@@ -230,7 +237,7 @@ static bool connection_read(struct tcp_connection *c, struct io_buffer *buffer,
     ssize_t n = buffer_read_from_fd(buffer, fd, eof);
     if (n < 0) return false;
     if ((!was_eof && *eof) ||
-        (n > 0 && (c->client_eof || c->upstream_eof)))
+        (n > 0 && (c->client_eof || c->upstream_eof || c->failure)))
         c->half_close_activity_ms = vane_monotonic_ms();
     return true;
 }
@@ -239,7 +246,7 @@ static bool connection_write(struct tcp_connection *c, struct io_buffer *buffer,
                              int fd) {
     ssize_t n = buffer_write_to_fd(buffer, fd);
     if (n < 0) return false;
-    if (n > 0 && (c->client_eof || c->upstream_eof))
+    if (n > 0 && (c->client_eof || c->upstream_eof || c->failure))
         c->half_close_activity_ms = vane_monotonic_ms();
     if (buffer->len == 0U) buffer_trim_empty(buffer);
     return true;
@@ -286,17 +293,20 @@ static void close_connection(struct tcp_worker *worker, uint32_t id) {
 
 static bool update_interests(struct tcp_worker *worker, uint32_t id) {
     struct tcp_connection *c = &worker->connections[id];
-    uint64_t ctok = event_token(TCP_EVENT_CLIENT, id, c->generation);
-    uint32_t cevents = EPOLLET;
-    if (!c->client_eof && c->c2u.len < c->c2u.max_cap) {
-        cevents |= EPOLLIN | EPOLLRDHUP;
-    }
-    if (c->u2c.len != 0U) cevents |= EPOLLOUT;
-    if (!epoll_mod_if_changed(worker->epoll_fd, c->client_fd, cevents, ctok,
-                              &c->client_events)) {
-        LOG_WARN("TCP worker %zu connection %u client epoll update failed: %s",
-                 worker->args->worker_index, id, strerror(errno));
-        return false;
+    if (c->client_fd >= 0) {
+        uint64_t ctok = event_token(TCP_EVENT_CLIENT, id, c->generation);
+        uint32_t cevents = EPOLLET;
+        if (!c->client_eof && c->c2u.len < c->c2u.max_cap &&
+            !(c->state == CONN_CONNECTING && c->failure == RELAY_CLIENT_FAILED)) {
+            cevents |= EPOLLIN | EPOLLRDHUP;
+        }
+        if (c->u2c.len != 0U) cevents |= EPOLLOUT;
+        if (!epoll_mod_if_changed(worker->epoll_fd, c->client_fd, cevents, ctok,
+                                  &c->client_events)) {
+            LOG_WARN("TCP worker %zu connection %u client epoll update failed: %s",
+                     worker->args->worker_index, id, strerror(errno));
+            return false;
+        }
     }
 
     if (c->upstream_fd >= 0) {
@@ -493,12 +503,11 @@ static bool route_probe(struct tcp_worker *worker, uint32_t id,
                   hello.has_sni ? hello.server_name : "none");
         return begin_connect(worker, id, target);
     }
-    if (result == VANE_PROBE_NOT_PROTOCOL) {
+    if (result == VANE_PROBE_NOT_PROTOCOL || result == VANE_PROBE_MALFORMED) {
         return begin_connect(worker, id,
             vane_route_select_fallback(worker->args->routes));
     }
-    if (result == VANE_PROBE_MALFORMED || eof_or_timeout ||
-        c->c2u.len == c->c2u.max_cap) {
+    if (eof_or_timeout || c->c2u.len == c->c2u.max_cap) {
         close_connection(worker, id);
         return false;
     }
@@ -546,19 +555,90 @@ static bool relay_done(const struct tcp_connection *c) {
            c->c2u.len == 0 && c->u2c.len == 0;
 }
 
+static void start_tail_drain(struct tcp_connection *c, enum relay_failure side) {
+    c->failure = side;
+    c->half_close_activity_ms = vane_monotonic_ms();
+    if (side == RELAY_CLIENT_FAILED) {
+        c->client_write_shutdown = true;
+        buffer_release(&c->u2c);
+    } else {
+        c->upstream_write_shutdown = true;
+        buffer_release(&c->c2u);
+    }
+}
+
+static void flush_relay_tail(struct tcp_worker *worker, uint32_t id) {
+    struct tcp_connection *c = &worker->connections[id];
+    const bool client_failed = c->failure == RELAY_CLIENT_FAILED;
+    int *source = client_failed ? &c->client_fd : &c->upstream_fd;
+    bool *source_eof = client_failed ? &c->client_eof : &c->upstream_eof;
+    uint32_t *source_events = client_failed ? &c->client_events : &c->upstream_events;
+    int destination = client_failed ? c->upstream_fd : c->client_fd;
+    struct io_buffer *tail = client_failed ? &c->c2u : &c->u2c;
+
+    // A failed socket may still have data in its kernel receive queue.
+    // Reaching the buffer limit is not equivalent to reaching the end.
+    if (!*source_eof &&
+        (!connection_read(c, tail, *source, source_eof) ||
+         tail->len < tail->max_cap))
+        *source_eof = true;
+    if (*source_eof && *source >= 0) {
+        epoll_del(worker->epoll_fd, *source);
+        close(*source);
+        *source = -1;
+        *source_events = 0U;
+    }
+    if ((tail->len != 0U && !connection_write(c, tail, destination)) ||
+        !maybe_half_close(c) || relay_done(c)) {
+        close_connection(worker, id);
+        return;
+    }
+    // If the source filled the buffer without reaching EAGAIN, recheck the
+    // edge once the surviving socket makes room for more of the tail.
+    if (!*source_eof && tail->len < tail->max_cap) *source_events = 0U;
+    (void)refresh_connection(worker, id);
+}
+
+static bool discard_undeliverable_input(int fd, bool *eof, uint32_t *events) {
+    uint8_t bytes[4096];
+    for (unsigned i = 0; i < 16U;) {
+        ssize_t n = recv(fd, bytes, sizeof(bytes), MSG_DONTWAIT);
+        if (n == 0) {
+            *eof = true;
+            return true;
+        }
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return errno == EAGAIN || errno == EWOULDBLOCK;
+        }
+        i++;
+    }
+    // Drain the surviving read half without growing a queue or holding up
+    // other connections when its peer keeps sending after our FIN.
+    *events = 0U;
+    return true;
+}
+
 static void flush_relay(struct tcp_worker *worker, uint32_t id) {
     struct tcp_connection *c = &worker->connections[id];
     if (c->state != CONN_RELAYING) {
         (void)refresh_connection(worker, id);
         return;
     }
+    if (c->failure != RELAY_HEALTHY) {
+        flush_relay_tail(worker, id);
+        return;
+    }
     bool client_full = c->c2u.len >= c->c2u.max_cap;
     bool upstream_full = c->u2c.len >= c->u2c.max_cap;
-    if ((c->c2u.len != 0U &&
-         !connection_write(c, &c->c2u, c->upstream_fd)) ||
-        (c->u2c.len != 0U &&
-         !connection_write(c, &c->u2c, c->client_fd))) {
-        close_connection(worker, id);
+    if (c->c2u.len != 0U && !connection_write(c, &c->c2u, c->upstream_fd)) {
+        start_tail_drain(c, RELAY_UPSTREAM_FAILED);
+        flush_relay_tail(worker, id);
+        return;
+    }
+    if (c->u2c.len != 0U && !connection_write(c, &c->u2c, c->client_fd)) {
+        start_tail_drain(c, RELAY_CLIENT_FAILED);
+        flush_relay_tail(worker, id);
         return;
     }
     if (c->c2u.len == 0U) c->c2u.max_cap = worker->relay_max;
@@ -577,30 +657,56 @@ static void flush_relay(struct tcp_worker *worker, uint32_t id) {
     else (void)refresh_connection(worker, id);
 }
 
-static void handle_client_event(struct tcp_worker *worker, uint32_t id,
-                                uint32_t events) {
+static void handle_relay_event(struct tcp_worker *worker, uint32_t id,
+                               enum relay_failure side, uint32_t events) {
     struct tcp_connection *c = &worker->connections[id];
-    if (c->state == CONN_PROBING) {
-        if ((events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0) {
-            if (!connection_read(c, &c->c2u, c->client_fd, &c->client_eof)) {
-                close_connection(worker, id);
-                return;
-            }
-            if (!route_probe(worker, id, c->client_eof)) return;
-        }
-        if ((events & EPOLLERR) != 0) close_connection(worker, id);
-        else if (c->state != CONN_FREE) flush_relay(worker, id);
-        return;
-    }
-    if ((events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0 && !c->client_eof) {
-        if (!connection_read(c, &c->c2u, c->client_fd, &c->client_eof)) {
+    const bool client = side == RELAY_CLIENT_FAILED;
+    const int fd = client ? c->client_fd : c->upstream_fd;
+    if (fd < 0) return;  // An event can remain in the current epoll batch.
+    bool *eof = client ? &c->client_eof : &c->upstream_eof;
+    struct io_buffer *from = client ? &c->c2u : &c->u2c;
+    const bool readable = (events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0;
+
+    if (c->failure != RELAY_HEALTHY) {
+        if (c->failure != side &&
+            ((events & EPOLLERR) != 0 ||
+             (readable && !*eof &&
+              !discard_undeliverable_input(fd, eof,
+                    client ? &c->client_events : &c->upstream_events)))) {
             close_connection(worker, id);
             return;
         }
+    } else if ((events & EPOLLERR) != 0) {
+        start_tail_drain(c, side);
+    } else if (readable && !*eof && !connection_read(c, from, fd, eof)) {
+        *eof = true;
+        start_tail_drain(c, side);
     }
-    if ((events & EPOLLERR) != 0) {
-        close_connection(worker, id);
+    flush_relay(worker, id);
+}
+
+static void handle_client_event(struct tcp_worker *worker, uint32_t id,
+                                uint32_t events) {
+    struct tcp_connection *c = &worker->connections[id];
+    if (c->client_fd < 0) return;
+    if (c->state == CONN_RELAYING) {
+        handle_relay_event(worker, id, RELAY_CLIENT_FAILED, events);
         return;
+    }
+    if (c->failure != RELAY_HEALTHY) return;
+    if (!c->client_eof &&
+        (events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR)) != 0 &&
+        !connection_read(c, &c->c2u, c->client_fd, &c->client_eof)) {
+        c->client_eof = true;
+        events |= EPOLLERR;
+    }
+    if (c->state == CONN_PROBING &&
+        !route_probe(worker, id, c->client_eof || (events & EPOLLERR) != 0))
+        return;
+    if ((events & EPOLLERR) != 0) {
+        // A selected backend can still consume queued client bytes after
+        // its nonblocking connect completes. Keep the source until then.
+        start_tail_drain(c, RELAY_CLIENT_FAILED);
     }
     flush_relay(worker, id);
 }
@@ -609,21 +715,11 @@ static void handle_upstream_event(struct tcp_worker *worker, uint32_t id,
                                   uint32_t events) {
     struct tcp_connection *c = &worker->connections[id];
     if (c->state == CONN_CONNECTING) {
-        if ((events & (EPOLLOUT | EPOLLERR | EPOLLHUP)) != 0 &&
+        if ((events & (EPOLLOUT | EPOLLERR | EPOLLHUP)) == 0 ||
             !finish_connect(worker, id)) return;
     }
-    if (c->state != CONN_RELAYING) return;
-    if ((events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0 && !c->upstream_eof) {
-        if (!connection_read(c, &c->u2c, c->upstream_fd, &c->upstream_eof)) {
-            close_connection(worker, id);
-            return;
-        }
-    }
-    if ((events & EPOLLERR) != 0) {
-        close_connection(worker, id);
-        return;
-    }
-    flush_relay(worker, id);
+    if (c->state == CONN_RELAYING)
+        handle_relay_event(worker, id, RELAY_UPSTREAM_FAILED, events);
 }
 
 static bool allocate_connection(struct tcp_worker *worker, int client_fd,
@@ -725,7 +821,7 @@ static void expire_connections(struct tcp_worker *worker, uint64_t now) {
             continue;
         }
         if (c->state == CONN_RELAYING &&
-            (c->client_eof || c->upstream_eof) &&
+            (c->client_eof || c->upstream_eof || c->failure) &&
             now - c->half_close_activity_ms >= half_close_idle) {
             close_connection(worker, id);
         }
