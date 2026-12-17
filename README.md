@@ -52,8 +52,10 @@ also removes the dedicated system user and group created by the installer.
 ## Configuration
 
 Each listener has a transport, a numeric IP socket address, and upstream
-targets. The [example configuration](configs/vane.json) covers both TCP and
-UDP on port 443. Validate edits before restarting the service.
+targets. The [default configuration](configs/vane.json) listens on TCP port
+443 only. Use it when another service handles UDP. Upgrades preserve existing
+listeners. UDP support is in maintenance mode. The [combined example](configs/vane-tcp-udp.json)
+shows how to enable both transports. Validate edits before restarting the service.
 
 ```sh
 vane --check /etc/vane/vane.json

@@ -41,8 +41,10 @@ for root in text_roots:
 if version_hits:
     raise SystemExit("release version appears outside VERSION: " + ", ".join(version_hits))
 
-with (ROOT / "configs/vane.json").open(encoding="ascii") as handle:
-    json.load(handle)
+for sample, transports in [("vane.json", ["tcp"]), ("vane-tcp-udp.json", ["tcp", "udp"])]:
+    with (ROOT / "configs" / sample).open(encoding="ascii") as handle:
+        if [item["transport"] for item in json.load(handle)["listeners"]] != transports:
+            raise SystemExit(f"unexpected transports in {sample}")
 
 required_files = [
     ".github/workflows/build.yml", "install.sh", "uninstall.sh", "configs/vane.json",

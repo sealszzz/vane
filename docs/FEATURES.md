@@ -5,7 +5,8 @@
 | TCP TLS | SNI from the visible ClientHello, including one split across TLS records |
 | QUIC v1 or v2 | SNI from the visible ClientHello reassembled from Initial packets |
 | TLS or QUIC with ECH | SNI in the outer ClientHello, typically the ECH public name |
-| UDP on a new tuple without a recognized Initial | Listener fallback |
+| Standalone 0-RTT on a listener with SNI rules | Match the active QUIC identity or wait within the probe limits for an Initial |
+| Other UDP on a new tuple without a recognized Initial | Listener fallback |
 
 ECH encrypts the inner ClientHello. Configure a route for the visible public
 name to reach an upstream that can handle that ECH configuration. See

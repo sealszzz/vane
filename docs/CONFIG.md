@@ -2,7 +2,9 @@
 
 Vane uses strict JSON. It rejects duplicate keys, invalid UTF-8, embedded NUL,
 excessive nesting, unknown fields, type errors, and overlapping listeners.
-Use numeric IP socket addresses for listeners and upstreams.
+Use numeric IP socket addresses for listeners and upstreams. Direct self-targets
+are rejected, including loopback targets covered by a wildcard listener.
+Check other local addresses and multi-hop routes separately.
 IPv4-mapped IPv6 listener addresses are rejected; use IPv4 notation for those
 listeners so aliases cannot bypass overlap validation.
 
@@ -49,12 +51,15 @@ following order.
 | ClientHello with SNI | Exact hostname, longest wildcard suffix, then `any` (also written `*`) |
 | ClientHello without SNI | `none`, then `any` |
 | Non-TLS TCP prefix or a short, undecided prefix when probing ends | Fallback |
-| UDP on a new tuple without a recognized QUIC Initial | Fallback |
+| Rejected TCP TLS framing or malformed ClientHello | Fallback |
+| Incomplete TLS-like record at EOF, timeout or buffer limit | Close |
+| Standalone QUIC 0-RTT before its Initial | Bounded wait for a matching identity |
+| Other UDP on a new tuple without a recognized Initial | Fallback |
 
 An SNI rule of `*.example.com` matches subdomains of `example.com`, including
 nested subdomains. An omitted `sni` field defines the fallback. Traffic is
-dropped when no applicable target exists or probing rejects a malformed
-handshake. A listener configured with only a fallback uses that target
+dropped when no applicable target exists or QUIC probing rejects a malformed
+Initial. A listener configured with only a fallback uses that target
 directly.
 
 Each listener allows one fallback, one `none` rule, and one `any` rule.

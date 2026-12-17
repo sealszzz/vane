@@ -21,6 +21,7 @@
 #define TCP_EVENT_BATCH 256
 #define TCP_ACCEPT_QUANTUM 128U
 #define TCP_BUFFER_INITIAL (16U * 1024U)
+#define TCP_PROXY_PREFIX sizeof(((struct vane_proxy_header *)0)->bytes)
 #define TCP_BUFFER_CACHE_LIMIT 16U
 #define TCP_EXPIRY_SCAN_INTERVAL_MS 100U
 
@@ -52,6 +53,7 @@ struct io_buffer {
     uint8_t *data;
     size_t cap;
     size_t max_cap;
+    size_t prefix;  /* Physical space reserved only during ClientHello probing. */
     size_t off;
     size_t len;
     struct tcp_buffer_cache *cache;
@@ -90,6 +92,7 @@ struct tcp_worker {
     size_t free_count;
     size_t capacity;
     size_t probe_max;
+    size_t probe_prefix;
     size_t relay_max;
     size_t u2c_max;
     size_t connecting_count;
@@ -154,16 +157,19 @@ static void buffer_trim_empty(struct io_buffer *buffer) {
 
 static bool buffer_reserve_tail(struct io_buffer *buffer, size_t required) {
     if (required <= buffer_tail_space(buffer)) return true;
-    if (buffer->off != 0U) buffer_compact(buffer);
+    if (buffer->off != 0U && !buffer->prefix) buffer_compact(buffer);
     if (required <= buffer_tail_space(buffer)) return true;
     if (buffer->len > buffer->max_cap || required > buffer->max_cap - buffer->len)
         return false;
-    size_t wanted = buffer->len + required;
-    size_t new_cap = buffer->cap == 0U ? VANE_MIN(TCP_BUFFER_INITIAL, buffer->max_cap)
+    if (buffer->max_cap > SIZE_MAX - buffer->prefix) return false;
+    size_t limit = buffer->max_cap + buffer->prefix;
+    size_t wanted = buffer->prefix + buffer->len + required;
+    size_t new_cap = buffer->cap == 0U ? VANE_MIN(TCP_BUFFER_INITIAL, limit)
                                        : buffer->cap;
     while (new_cap < wanted) {
-        size_t next = new_cap > SIZE_MAX / 2U ? buffer->max_cap : new_cap * 2U;
-        if (next > buffer->max_cap) next = buffer->max_cap;
+        size_t next = new_cap > limit / 2U ? limit : new_cap * 2U;
+        /* Avoid a second growth just for the prefix at the probe limit. */
+        if (next == buffer->max_cap) next = limit;
         if (next <= new_cap) return false;
         new_cap = next;
     }
@@ -176,6 +182,7 @@ static bool buffer_reserve_tail(struct io_buffer *buffer, size_t required) {
     if (data == NULL) return false;
     buffer->data = data;
     buffer->cap = new_cap;
+    buffer->off = buffer->prefix;
     return true;
 }
 
@@ -354,13 +361,21 @@ static bool prepend_proxy_header(struct tcp_connection *c,
     struct vane_proxy_header header;
     if (!vane_proxy_v2_encode(&c->client_addr, &local,
                                 VANE_PROXY_STREAM, &header, err)) return false;
-    if (!buffer_reserve_tail(&c->c2u, header.len)) {
-        vane_error_set(err, "TCP relay buffer cannot hold PROXY header");
-        return false;
+    /* A fallback-only listener may connect before its first read. */
+    if (c->c2u.len == 0U) {
+        c->c2u.off = 0U;
+        if (!buffer_reserve_tail(&c->c2u, header.len)) {
+            vane_error_set(err, "TCP relay buffer cannot hold PROXY header");
+            return false;
+        }
+    } else {
+        if (c->c2u.off < header.len) {
+            vane_error_set(err, "missing TCP PROXY header headroom");
+            return false;
+        }
+        c->c2u.off -= header.len;
     }
-    buffer_compact(&c->c2u);
-    memmove(c->c2u.data + header.len, c->c2u.data, c->c2u.len);
-    memcpy(c->c2u.data, header.bytes, header.len);
+    memcpy(c->c2u.data + c->c2u.off, header.bytes, header.len);
     c->c2u.len += header.len;
     return true;
 }
@@ -410,17 +425,10 @@ static bool begin_connect(struct tcp_worker *worker, uint32_t id,
         return false;
     }
     c->target = target;
-    if (c->c2u.len > SIZE_MAX - sizeof(struct vane_proxy_header)) {
-        close_connection(worker, id);
-        return false;
-    }
-    /* The probe read may have stopped at its old limit without EAGAIN.
-     * Preserve that fact before adding PROXY headroom changes max_cap;
-     * refresh_connection must recheck any unread client bytes under ET. */
+    /* Recheck unread bytes if the probe stopped at its logical limit. */
     if (!c->client_eof && c->c2u.len >= c->c2u.max_cap)
         c->client_events = 0U;
-    c->c2u.max_cap = VANE_MAX(worker->relay_max,
-        c->c2u.len + sizeof(struct vane_proxy_header));
+    c->c2u.prefix = 0U;
     struct vane_error err = {0};
     if (!prepend_proxy_header(c, &err)) {
         LOG_DEBUG("TCP worker %zu proxy header failed: %s",
@@ -445,6 +453,7 @@ static bool begin_connect(struct tcp_worker *worker, uint32_t id,
     worker->connecting_count++;
     c->deadline_ms = vane_monotonic_ms() + worker->args->runtime->tcp_connect_timeout_ms;
     c->upstream_events = EPOLLOUT | EPOLLRDHUP | EPOLLET;
+    c->c2u.max_cap = VANE_MAX(worker->relay_max, c->c2u.len);
     if (!epoll_add(worker->epoll_fd, fd, c->upstream_events,
                    event_token(TCP_EVENT_UPSTREAM, id, c->generation))) {
         c->upstream_events = 0U;
@@ -737,6 +746,7 @@ static bool allocate_connection(struct tcp_worker *worker, int client_fd,
     c->upstream_fd = -1;
     c->client_addr = *client;
     buffer_init(&c->c2u, worker->probe_max, &worker->buffer_cache);
+    c->c2u.prefix = worker->probe_prefix;
     buffer_init(&c->u2c, worker->u2c_max, &worker->buffer_cache);
     c->deadline_ms = vane_monotonic_ms() + worker->args->runtime->tcp_probe_timeout_ms;
     c->client_events = EPOLLIN | EPOLLRDHUP | EPOLLET;
@@ -841,6 +851,9 @@ void *vane_tcp_worker_main(void *opaque) {
     if (capacity == 0U || capacity > 0x00ffffffU) goto done;
     worker.capacity = capacity;
     worker.connecting_limit = args->tcp_connecting_limit;
+    for (size_t i = 0; i < args->listener->target_count; i++)
+        if (args->listener->targets[i].proxy_protocol)
+            worker.probe_prefix = TCP_PROXY_PREFIX;
     worker.probe_max = args->runtime->tcp_probe_buffer_bytes;
     worker.relay_max = args->runtime->tcp_relay_buffer_bytes;
     worker.u2c_max = worker.relay_max;

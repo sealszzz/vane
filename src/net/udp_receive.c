@@ -103,58 +103,57 @@ static void process_segment(struct udp_worker *worker,
     bool looks_zero_rtt = !looks_initial && has_protocol_rules &&
                           vane_quic_looks_like_zero_rtt(data, len);
     struct vane_quic_initial_identity incoming;
-    if (looks_initial &&
-        !vane_quic_read_initial_identity(data, len, &incoming)) {
-        LOG_TRACE("UDP worker %zu rejected invalid QUIC Initial header bytes=%zu",
+    bool identified = looks_initial || looks_zero_rtt;
+    if ((looks_initial && !vane_quic_read_initial_identity(data, len, &incoming)) ||
+        (looks_zero_rtt && !vane_quic_read_long_header_identity(data, len, &incoming))) {
+        LOG_TRACE("UDP worker %zu rejected invalid QUIC long header bytes=%zu",
                   worker->args->worker_index, len);
         return;
     }
     uint64_t now = vane_monotonic_ms();
     if (id != SIZE_MAX) {
         struct udp_flow *flow = &worker->flows[id];
-        if (flow->state != UDP_FLOW_PENDING && looks_initial &&
+        if (flow->state != UDP_FLOW_PENDING && identified &&
             udp_flow_quic_identity_retired(flow, &incoming, now)) {
-            LOG_TRACE("UDP worker %zu flow=%zu dropped retired QUIC Initial",
+            LOG_TRACE("UDP worker %zu flow=%zu dropped retired QUIC packet",
                       worker->args->worker_index, id);
             return;
         }
-        flow->last_activity_ms = now;
         if (flow->state == UDP_FLOW_PENDING) {
             append_probe_packet(worker, id, data, len, tclass, has_tclass);
             return;
         }
-        bool active_initial = looks_initial &&
-                              packet_matches_active_initial(flow, &incoming,
-                                                              data, len);
-        if (flow->state == UDP_FLOW_REPROBING) {
-            bool candidate = looks_initial
-                ? vane_quic_initial_identity_equal(&flow->reprobe_identity,
-                                                   &incoming)
+        bool active = looks_initial
+            ? packet_matches_active_initial(flow, &incoming, data, len)
+            : looks_zero_rtt && udp_flow_quic_identity_matches(flow, &incoming);
+        if (flow->state == UDP_FLOW_REPROBING && !active) {
+            bool candidate = identified
+                ? vane_quic_initial_identity_equal(&flow->reprobe_identity, &incoming)
                 : packet_matches_reprobe_candidate(flow, data, len);
-            if (candidate && !active_initial)
+            if (candidate) {
                 append_probe_packet(worker, id, data, len, tclass, has_tclass);
-            else if (!looks_initial || active_initial)
-                (void)udp_forward_upstream(worker, id, data, len,
-                                           tclass, has_tclass);
-            return;
-        }
-        if (flow->state == UDP_FLOW_ACTIVE ||
-            flow->state == UDP_FLOW_QUIESCENT) {
-            if (looks_initial && !active_initial) {
-                (void)begin_reprobe_for_packet(worker, id, &incoming,
-                                               data, len, tclass, has_tclass);
                 return;
             }
-            if (flow->state == UDP_FLOW_QUIESCENT &&
-                !udp_flow_resume(worker, id))
-                return;
-            (void)udp_forward_upstream(worker, id, data, len,
-                                       tclass, has_tclass);
+            if (identified) {
+                /* An orphan 0-RTT cannot lock out the next real Initial. */
+                struct udp_probe *probe = udp_probe_get(worker, flow);
+                if (!looks_initial || probe == NULL || probe->has_initial) return;
+                udp_flow_cancel_reprobe(worker, id, "superseded early data");
+            }
+        }
+        if (identified && !active) {
+            (void)begin_reprobe_for_packet(worker, id, &incoming,
+                                           data, len, tclass, has_tclass);
             return;
         }
+        if (flow->state == UDP_FLOW_QUIESCENT && !udp_flow_resume(worker, id))
+            return;
+        flow->last_activity_ms = now;
+        (void)udp_forward_upstream(worker, id, data, len, tclass, has_tclass);
+        return;
     }
 
-    bool needs_probe = looks_initial || looks_zero_rtt;
+    bool needs_probe = identified;
     size_t new_id = 0;
     struct udp_flow *flow = udp_flow_insert(worker, key, needs_probe, &new_id);
     if (flow == NULL) {
@@ -189,10 +188,10 @@ static bool same_tclass(const struct vane_udp_meta *a,
 static bool active_packet_requires_segment_path(
     const struct udp_worker *worker, const struct udp_flow *flow,
     const uint8_t *data, size_t len) {
-    /* Validate every recognized Initial before allowing an aggregate fast
-     * path, including malformed and undersized headers on an existing flow. */
+    /* GRO, rebatching and single packets share the same identity gate. */
     if (vane_route_has_protocol_rules(worker->args->routes) &&
-        vane_quic_looks_like_initial(data, len))
+        (vane_quic_looks_like_initial(data, len) ||
+         vane_quic_looks_like_zero_rtt(data, len)))
         return true;
     return flow->state == UDP_FLOW_REPROBING &&
            packet_matches_reprobe_candidate(flow, data, len);

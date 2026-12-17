@@ -80,6 +80,7 @@ install -m 0755 install.sh uninstall.sh "$PACKAGE_ROOT/"
 install -m 0644 VERSION README.md SECURITY.md CHANGELOG.md BUILDING.md LICENSE \
   THIRD_PARTY_NOTICES.md "$PACKAGE_ROOT/"
 install -m 0644 docs/ARCHITECTURE.md docs/CONFIG.md docs/FEATURES.md "$PACKAGE_ROOT/docs/"
+install -m 0644 configs/vane-tcp-udp.json "$PACKAGE_ROOT/configs/vane-tcp-udp.json"
 install -m 0644 configs/vane.json "$PACKAGE_ROOT/configs/vane.json"
 install -m 0644 "$BUILD_DIR/third-party-licenses/AWS-LC-LICENSE" \
   "$PACKAGE_ROOT/third_party/licenses/AWS-LC-LICENSE"
@@ -103,6 +104,7 @@ printf '%s\n' "$version_output" | grep -Fqx "vane $VERSION" || fail "stripped bi
 printf '%s\n' "$version_output" | grep -Fqx "commit $SOURCE_COMMIT" || fail "stripped binary commit does not match"
 printf '%s\n' "$version_output" | grep -Fqx "cpu $CPU_LEVEL" || fail "stripped binary CPU metadata does not match"
 "${RUNNER[@]}" "$PACKAGE_ROOT/bin/vane" --check "$PACKAGE_ROOT/configs/vane.json" >/dev/null
+"${RUNNER[@]}" "$PACKAGE_ROOT/bin/vane" --check "$PACKAGE_ROOT/configs/vane-tcp-udp.json" >/dev/null
 
 # Repeat all process-level tests against the stripped payload.
 VANE_TEST_RUNNER="$TEST_RUNNER" python3 tests/integration/integration_smoke.py "$PACKAGE_ROOT/bin/vane"

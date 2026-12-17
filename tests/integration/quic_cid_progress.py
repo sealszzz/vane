@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Observed server Initial CID changes must preserve the existing UDP route."""
+from contextlib import ExitStack
 from pathlib import Path
+import select
 import socket
 import sys
 
@@ -128,6 +130,67 @@ def run_same_upstream(binary):
             assert backend.recvfrom(65535) == (initial, peer)
 
 
+def test_first_flight(binary, version):
+    def endpoint():
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.settimeout(1)
+        return sock
+
+    def initial(tag, **kw):
+        return smoke.make_quic_initial(tag + ".test", version,
+                                       dcid=tag.upper().encode() * 8,
+                                       scid=tag.encode() * 8, **kw)
+
+    def early(tag):
+        hello = initial(tag)
+        return with_leading_packet(hello, 0xd0 if version == 1 else 0xe0,
+                                   tag.upper().encode() * 8, tag.encode() * 8)[:-len(hello)]
+
+    a, b = initial("a"), initial("b")
+    old, new, orphan = early("a"), early("b"), early("c")
+    head = initial("b", crypto_limit=16)
+    rest = smoke.make_tls_handshake("b.test")[16:]
+    tail = initial("b", packet_number=1, crypto_frames=(
+        b"\x06" + smoke.encode_varint(16) + smoke.encode_varint(len(rest)) + rest))
+    cases = [
+        # Seed A, input, output on A after seeding, output on B.
+        (False, [new, b], [], [b, new]),
+        (True, [new, b], [], [b, new]),
+        (True, [b, old], [], [b]),
+        (True, [head, new, tail], [], [head, tail, new]),
+        (False, [old, b], [], [b]),
+        (True, [orphan, old, b], [old], [b]),
+        (True, [tail, old, new, head], [old], [head, tail, new]),
+        (False, [new] * 7 + [head, tail], [], [head, tail] + [new] * 6),
+    ]
+    with endpoint() as left, endpoint() as right, endpoint() as fallback:
+        addr = ("127.0.0.1", smoke.reserve_port(socket.SOCK_DGRAM))
+        targets = [{"location": "127.0.0.1:%d" % sock.getsockname()[1],
+                    "sni": [tag + ".test"]} for tag, sock in (("a", left), ("b", right))]
+        targets.append({"location": "127.0.0.1:%d" % fallback.getsockname()[1]})
+        config = {"listeners": [{"transport": "udp", "address": "%s:%d" % addr,
+                                 "targets": targets}]}
+        with maintenance.instance(binary, config):
+            # Keep all client ports distinct between cases.
+            with ExitStack() as stack:
+                for index, (seed, packets, out_a, out_b) in enumerate(cases):
+                    client = stack.enter_context(endpoint())
+                    if seed:
+                        client.sendto(a, addr)
+                        payload, peer = left.recvfrom(65535)
+                        assert payload == a
+                        left.sendto(b"ok", peer)
+                        assert client.recv(2) == b"ok"
+                    for packet in packets:
+                        client.sendto(packet, addr)
+                    for sock, wanted in ((left, out_a), (right, out_b)):
+                        for packet in wanted:
+                            assert sock.recv(65535) == packet, (version, index)
+                    assert not select.select([left, right, fallback], [], [], 0.025)[0], (
+                        version, index, "unexpected backend delivery")
+
+
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         raise SystemExit("usage: quic_cid_progress.py VANE_BINARY")
@@ -139,6 +202,7 @@ if __name__ == "__main__":
         maintenance.USE_NOTIFY = False
     binary = str(Path(sys.argv[1]).resolve())
     for version in (1, 2):
+        test_first_flight(binary, version)
         for retry in (False, True):
             run(binary, version, retry)
         run(binary, version, False, grease_bit=True)

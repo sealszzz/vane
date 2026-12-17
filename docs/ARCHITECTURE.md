@@ -24,6 +24,9 @@ events after reuse.
   in the same callback. `EPOLLOUT` stays armed for unsent bytes. Draining a
   full read buffer forces an edge-triggered readiness recheck even if the
   interest mask stayed the same.
+- A listener with any PROXY target reserves a 64-byte prefix in the probe
+  buffer. The payload limit is unchanged. The selected header is written
+  immediately before the payload.
 - EOF removes read interest from that direction. Vane relays the FIN after
   upstream connect and after queued bytes drain. The reverse direction can
   remain active.
@@ -42,20 +45,18 @@ events after reuse.
 - `udp_send.c`: upstream GSO, downstream `sendmmsg`, PROXY v2, and per-datagram
   fallback.
 
-An `EINVAL`, `EMSGSIZE`, or unsupported-offload result disables GSO on the
-affected upstream flow or public worker socket. Vane sends the unsent portion
+An `EINVAL`, `EIO`, or unsupported-offload result disables GSO on the
+affected upstream flow or public worker socket. An `EMSGSIZE` result
+falls back for that send without disabling GSO. Vane sends the unsent portion
 as individual datagrams, including any short tail. UDP PROXY v2 adds one
 header per original datagram. Downstream still uses `sendmmsg`, advancing by
 the count of completed messages before retrying the remainder. Backpressure
 such as `ENOBUFS` stops that send attempt.
 
-Recoverable upstream receive errors do not imply an empty payload queue. The
-worker continues receiving within the turn budget; after eight recoverable
-errors, 64 successful receive results, or 1 MiB of aggregate payload in one
-turn it explicitly rearms the socket before yielding. The byte budget can
-overshoot by at most one receive buffer. GRO results count as one result, with
-all their original datagrams preserved. This bounds hot-flow occupancy while
-preserving edge-triggered progress without another network packet.
+Upstream UDP uses level-triggered epoll. Each turn stops after eight
+recoverable errors, 64 receive results, or 1 MiB of aggregate payload.
+The byte threshold is checked between batches and may be exceeded by
+the last batch. A GRO result counts once.
 
 There are no locks, queues, or cross-thread packet handoffs between these
 modules. Release LTO may optimize across translation units.
@@ -72,11 +73,10 @@ compaction, and epoll tokens contain a flow ID and generation.
 - `ACTIVE(unconfirmed)`: packets were forwarded, but no upstream response has
   arrived; a short idle timeout applies.
 - `ACTIVE(confirmed)`: the upstream path has responded.
-- `REPROBING`: a complete-looking Initial for a different QUIC connection was
-  observed on an existing public tuple. The old upstream socket remains open;
-  only matching candidate long-header packets are buffered while established
-  traffic continues on the old path. Other new Initial candidates are dropped
-  until the current bounded side probe completes or is cancelled.
+- `REPROBING`: a different Initial or standalone 0-RTT opens a bounded
+  side probe. The established socket keeps carrying active traffic.
+  An Initial may supersede a candidate with only early data. Once an
+  Initial is present, unrelated Initial and early packets are discarded.
 - `QUIESCENT`: a confirmed flow has been idle for three minutes. Traffic in
   either direction refreshes activity. A quiescent flow resumes on the same
   socket and source port while it remains in the table.
@@ -103,7 +103,7 @@ compaction, and epoll tokens contain a flow ID and generation.
 - Each flow remembers up to four replaced Initial identities for two minutes,
   including observed Retry and server Initial continuations when applicable.
   The four-entry bound is shared by all aliases. Recent old Initial
-  packets are discarded before they can replace the current route. This bounded
+  and standalone 0-RTT packets are discarded before they can replace the current route. This bounded
   history is not general anti-replay protection or multi-connection CID routing.
 - A confirmed flow has a rolling 24-hour hard-idle limit, but it may be removed
   earlier by capacity-pressure reclamation, shutdown, or a non-preservable
@@ -130,18 +130,23 @@ flows. A full burst tier rejects new flows when none can be reclaimed.
 ## Data paths
 
 Public listeners use level-triggered epoll so they can yield after bounded
-work. Established TCP and upstream UDP sockets use edge-triggered epoll.
+work. Established TCP uses edge-triggered epoll. Upstream UDP stays level-triggered.
 
 | UDP direction | Receive | Forward |
 |---|---|---|
 | Public to upstream | `recvmmsg` collects payload, destination IP, traffic class, and GRO metadata | Look up the flow, probe when needed, and send on the connected UDP socket |
-| Upstream to public | `recvmsg` reads into a downstream batch slot | `sendmmsg` uses the original public IP as the source and preserves traffic class |
+| Upstream to public | `recvmmsg` reads into downstream batch slots | `sendmmsg` uses the original public IP as the source and preserves traffic class |
 
 ## Protocol boundary
 
 Vane reads TLS ClientHello directly from TCP or reassembles it from QUIC v1
 and v2 Initial CRYPTO frames. The selected upstream handles the handshake and
 transport state.
+
+When routing succeeds, Vane first forwards the cached datagram containing
+the start of the CRYPTO stream, then other Initial datagrams, then remaining
+datagrams in arrival order. Standalone 0-RTT requires a matching identity.
+Coalesced packets stay together. No extra timer runs after classification.
 
 Protection keys derived from a QUIC Initial DCID, packet-number reconstruction
 state, and decrypted Initial payloads are retained only for the lifetime of one

@@ -57,6 +57,9 @@ struct udp_flow_key {
 };
 
 struct udp_probe {
+    bool has_initial;
+    bool has_start;
+    uint8_t kinds[UDP_PROBE_MAX_DATAGRAMS_HARD];
     struct vane_quic_probe_state *parser;
     uint8_t *data;
     size_t capacity;

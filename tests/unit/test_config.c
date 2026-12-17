@@ -17,6 +17,22 @@ static char *write_temp(const char *text) {
     return path;
 }
 
+static void test_self_target(const char *transport, const char *address,
+                             const char *location, bool valid) {
+    char text[512];
+    snprintf(text, sizeof(text),
+             "{\"listeners\":[{\"address\":\"%s\",\"transport\":\"%s\","
+             "\"targets\":[{\"location\":\"%s\"}]}]}", address, transport, location);
+    char *path = write_temp(text);
+    struct vane_config cfg;
+    struct vane_error error = {0};
+    assert(vane_config_load(path, &cfg, &error) == valid);
+    if (valid) vane_config_destroy(&cfg);
+    else assert(strstr(error.message, "own listener") != NULL);
+    unlink(path);
+    free(path);
+}
+
 static void test_proxy_protocol_defaults(void) {
     const char *text =
         "{\"listeners\":["
@@ -184,6 +200,15 @@ int main(void) {
     unlink(path);
     free(path);
 
+    test_self_target("tcp", "127.0.0.1:443", "127.0.0.1:443", false);
+    test_self_target("tcp", "127.0.0.1:443", "[::ffff:127.0.0.1]:443", false);
+    test_self_target("tcp", "[::]:443", "127.1.2.3:443", false);
+    test_self_target("udp", "[::]:443", "[::1]:443", false);
+    test_self_target("udp", "0.0.0.0:443", "[::ffff:127.0.0.1]:443", false);
+    test_self_target("tcp", "127.0.0.1:443", "0.0.0.0:443", false);
+    test_self_target("tcp", "[::]:443", "192.0.2.1:443", true);
+    test_self_target("tcp", "0.0.0.0:443", "[::1]:443", true);
+    test_self_target("tcp", "127.0.0.1:443", "127.0.0.2:443", true);
     test_proxy_protocol_defaults();
     test_drop_proxy_protocol();
     test_runtime_root_rejected();

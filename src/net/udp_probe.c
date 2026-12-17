@@ -52,11 +52,12 @@ void udp_probe_destroy(struct udp_worker *worker, struct udp_flow *flow) {
     flow->probe_id = UINT32_MAX;
 }
 
+enum probe_kind { PROBE_START, PROBE_INITIAL, PROBE_EARLY, PROBE_OTHER };
+
 static bool probe_evict_one_non_initial(struct udp_probe *probe) {
     for (size_t i = 0U; i < probe->count; i++) {
-        const uint8_t *pkt = probe->data + probe->offsets[i];
         size_t pkt_len = probe->lengths[i];
-        if (vane_quic_looks_like_initial(pkt, pkt_len)) continue;
+        if (probe->kinds[i] <= PROBE_INITIAL) continue;
         size_t off = probe->offsets[i];
         size_t tail = probe->total_bytes - (off + pkt_len);
         if (tail != 0U) {
@@ -66,6 +67,7 @@ static bool probe_evict_one_non_initial(struct udp_probe *probe) {
         probe->total_bytes -= pkt_len;
         for (size_t j = i + 1U; j < probe->count; j++) {
             probe->offsets[j - 1U] = (uint32_t)(probe->offsets[j] - pkt_len);
+            probe->kinds[j - 1U] = probe->kinds[j];
             probe->lengths[j - 1U] = probe->lengths[j];
             probe->tclasses[j - 1U] = probe->tclasses[j];
             probe->has_tclass[j - 1U] = probe->has_tclass[j];
@@ -120,6 +122,9 @@ bool udp_probe_append(struct udp_worker *worker, struct udp_flow *flow,
         probe->capacity = new_capacity;
     }
     size_t i = probe->count++;
+    probe->kinds[i] = is_initial ? PROBE_INITIAL :
+        vane_quic_looks_like_zero_rtt(data, len) ? PROBE_EARLY : PROBE_OTHER;
+    if (is_initial) probe->has_initial = true;
     probe->offsets[i] = (uint32_t)probe->total_bytes;
     probe->lengths[i] = (uint32_t)len;
     probe->tclasses[i] = tclass;
@@ -127,6 +132,8 @@ bool udp_probe_append(struct udp_worker *worker, struct udp_flow *flow,
     if (len != 0U) memcpy(probe->data + probe->total_bytes, data, len);
     probe->total_bytes += len;
     flow->probe_activity_ms = vane_monotonic_ms();
+    if (flow->state == UDP_FLOW_PENDING)
+        flow->last_activity_ms = flow->probe_activity_ms;
     return true;
 }
 
@@ -147,9 +154,13 @@ static enum vane_probe_result run_pending_probe(struct udp_worker *worker,
         }
     }
     size_t i = probe->count - 1U;
-    return vane_quic_probe_feed(probe->parser,
-                                  probe->data + probe->offsets[i],
-                                  probe->lengths[i], hello, err);
+    enum vane_probe_result status = vane_quic_probe_feed(
+        probe->parser, probe->data + probe->offsets[i], probe->lengths[i], hello, err);
+    if (!probe->has_start && vane_quic_probe_last_has_start(probe->parser)) {
+        probe->kinds[i] = PROBE_START;
+        probe->has_start = true;
+    }
+    return status;
 }
 
 static bool probe_initial_identity(
@@ -157,6 +168,7 @@ static bool probe_initial_identity(
     struct vane_quic_initial_identity *identity) {
     if (probe == NULL || identity == NULL) return false;
     for (size_t i = 0; i < probe->count; i++) {
+        if (probe->kinds[i] > PROBE_INITIAL) continue;
         const uint8_t *packet = probe->data + probe->offsets[i];
         if (vane_quic_read_initial_identity(packet, probe->lengths[i],
                                               identity))
@@ -169,12 +181,28 @@ static void flush_pending_probe(struct udp_worker *worker, size_t id) {
     struct udp_flow *flow = &worker->flows[id];
     struct udp_probe *probe = udp_probe_get(worker, flow);
     if (probe == NULL) return;
-    for (size_t i = 0; i < probe->count; i++) {
-        const uint8_t *packet = probe->data + probe->offsets[i];
-        if (!udp_forward_upstream(worker, id, packet, probe->lengths[i],
-                                  probe->tclasses[i], probe->has_tclass[i]))
-            break;
+    /* Replay whole datagrams. Never wait for another packet once routed.
+     * Preserve order within each class and leave fallback traffic in FIFO. */
+    unsigned passes = flow->has_quic_identity && probe->count > 1U ? 3U : 1U;
+    for (unsigned phase = 0U; phase < passes; phase++) {
+        for (size_t i = 0; i < probe->count; i++) {
+            uint8_t kind = probe->kinds[i];
+            if (passes > 1U && phase != VANE_MIN(kind, PROBE_EARLY)) continue;
+            const uint8_t *packet = probe->data + probe->offsets[i];
+            size_t len = probe->lengths[i];
+            if (kind == PROBE_EARLY) {
+                struct vane_quic_initial_identity incoming;
+                if (!flow->has_quic_identity ||
+                    !vane_quic_read_long_header_identity(packet, len, &incoming) ||
+                    !udp_flow_quic_identity_matches(flow, &incoming))
+                    continue;
+            }
+            if (!udp_forward_upstream(worker, id, packet, len,
+                                      probe->tclasses[i], probe->has_tclass[i]))
+                goto done;
+        }
     }
+done:
     /* A send failure can preserve a confirmed socket or remove the flow.
      * Either way the completed probe no longer owns a pending slot. */
     udp_probe_destroy(worker, flow);

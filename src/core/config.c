@@ -336,6 +336,35 @@ static bool validate_listener_routes(const struct vane_listener_config *listener
     return valid;
 }
 
+/* Reject direct loops without assuming that an arbitrary unicast address
+ * is local. Listeners cannot be mapped IPv6 addresses, but targets can. */
+static bool targets_listener(const struct vane_addr *bind_addr,
+                             const struct vane_addr *dest) {
+    if (vane_addr_port(bind_addr) != vane_addr_port(dest)) return false;
+    if (vane_addr_equal(bind_addr, dest)) return true;
+    if (vane_addr_effective_family(dest) == AF_INET) {
+        uint32_t ip;
+        if (dest->storage.ss_family == AF_INET) {
+            ip = ((const struct sockaddr_in *)&dest->storage)->sin_addr.s_addr;
+        } else {
+            const struct sockaddr_in6 *v6 = (const struct sockaddr_in6 *)&dest->storage;
+            memcpy(&ip, v6->sin6_addr.s6_addr + 12, sizeof(ip));
+        }
+        if (ip == INADDR_ANY) ip = htonl(INADDR_LOOPBACK);
+        if (bind_addr->storage.ss_family == AF_INET &&
+            ((const struct sockaddr_in *)&bind_addr->storage)->sin_addr.s_addr == ip)
+            return true;
+        return vane_addr_is_wildcard(bind_addr) && (ntohl(ip) >> 24) == 127U;
+    }
+    if (bind_addr->storage.ss_family != AF_INET6) return false;
+    const struct sockaddr_in6 *local = (const struct sockaddr_in6 *)&bind_addr->storage;
+    const struct sockaddr_in6 *peer = (const struct sockaddr_in6 *)&dest->storage;
+    return (IN6_IS_ADDR_LOOPBACK(&local->sin6_addr) ||
+            IN6_IS_ADDR_UNSPECIFIED(&local->sin6_addr)) &&
+           (IN6_IS_ADDR_LOOPBACK(&peer->sin6_addr) ||
+            IN6_IS_ADDR_UNSPECIFIED(&peer->sin6_addr));
+}
+
 static bool parse_listener(json_object *obj, struct vane_listener_config *listener,
                            size_t index, struct vane_error *err) {
     char where[64];
@@ -381,6 +410,11 @@ static bool parse_listener(json_object *obj, struct vane_listener_config *listen
         char target_where[96];
         (void)snprintf(target_where, sizeof(target_where), "%s.targets[%zu]", where, i);
         if (!parse_target(target_obj, &listener->targets[i], target_where, err)) return false;
+        if (listener->targets[i].location_kind == VANE_LOCATION_ADDRESS &&
+            targets_listener(&listener->address, &listener->targets[i].location)) {
+            vane_error_set(err, "%s.location points back to its own listener", target_where);
+            return false;
+        }
     }
     return validate_listener_routes(listener, where, err);
 }

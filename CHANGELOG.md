@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.11
+
+- Reserve PROXY v2 headroom on listeners that use it. A selected header no longer moves the buffered ClientHello.
+- Reject direct listener self-targets during configuration validation.
+- Default new installations to TCP port 443. Keep existing configurations and provide a combined TCP/UDP example.
+- Fix QUIC first-flight ordering and misdelivery of standalone 0-RTT on reused tuples. Rejected probe packets no longer refresh pending activity.
+
 ## 0.2.10
 
 - Drain bytes already queued on a failed TCP socket across relay buffer limits (`EPOLLERR` / write failure), then finish the surviving write half while keeping the surviving read half bounded until its peer closes or the half-close idle timeout expires.

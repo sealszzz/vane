@@ -24,6 +24,7 @@ struct vane_datagram_view {
 };
 
 struct vane_quic_probe_state;
+bool vane_quic_probe_last_has_start(const struct vane_quic_probe_state *s);
 
 struct vane_quic_probe_state *vane_quic_probe_state_new(void);
 void vane_quic_probe_state_free(struct vane_quic_probe_state *state);

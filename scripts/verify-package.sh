@@ -72,6 +72,7 @@ THIRD_PARTY_NOTICES.md
 VERSION
 bin/vane
 configs/vane.json
+configs/vane-tcp-udp.json
 docs/ARCHITECTURE.md
 docs/CONFIG.md
 docs/FEATURES.md

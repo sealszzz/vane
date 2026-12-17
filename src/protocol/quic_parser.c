@@ -785,7 +785,11 @@ struct vane_quic_probe_state {
     size_t frame_capacity;
     uint8_t *stream;
     size_t stream_capacity;
+    bool last_start;
 };
+bool vane_quic_probe_last_has_start(const struct vane_quic_probe_state *s) {
+    return s != NULL && s->last_start;
+}
 
 struct vane_quic_probe_state *vane_quic_probe_state_new(void) {
     return calloc(1U, sizeof(struct vane_quic_probe_state));
@@ -898,6 +902,7 @@ vane_quic_probe_feed(struct vane_quic_probe_state *state,
     if (state == NULL || datagram == NULL || hello == NULL)
         return VANE_PROBE_NOT_PROTOCOL;
     memset(hello, 0, sizeof(*hello));
+    state->last_start = false;
     if (!vane_quic_looks_like_initial(datagram, datagram_len)) {
         if (state->have_context || vane_quic_looks_like_zero_rtt(datagram, datagram_len))
             return VANE_PROBE_NEED_MORE;
@@ -952,6 +957,7 @@ vane_quic_probe_feed(struct vane_quic_probe_state *state,
     /* Frame data points into the retained decrypted payloads. Extract only
      * the newly received packets; previous frames remain valid in state. */
     free(fresh);
+    size_t first_frame = state->frame_count;
     for (size_t i = state->payload_count - fresh_count;
          i < state->payload_count; i++) {
         if (!extract_frames(state->payloads[i].data, state->payloads[i].len,
@@ -959,6 +965,9 @@ vane_quic_probe_feed(struct vane_quic_probe_state *state,
                             &state->frame_capacity, err))
             return VANE_PROBE_MALFORMED;
     }
+    for (size_t j = first_frame; j < state->frame_count; j++)
+        if (state->frames[j].offset == 0U && state->frames[j].len != 0U)
+            state->last_start = true;
     return reassemble_and_parse(state->frames, state->frame_count, hello,
                                 &state->stream, &state->stream_capacity, err);
 }

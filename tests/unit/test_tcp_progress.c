@@ -104,6 +104,7 @@ static void test_probe_transition(bool proxy, bool tls, bool collision) {
         .connections = &connection, .free_ids = &free_id, .free_count = 1U,
         .capacity = 1U, .connecting_limit = 1U,
         .probe_max = VANE_TLS_HANDSHAKE_MAX_SIZE,
+        .probe_prefix = proxy ? TCP_PROXY_PREFIX : 0U,
         .relay_max = TCP_BUFFER_INITIAL, .u2c_max = TCP_BUFFER_INITIAL,
     };
     assert(worker.epoll_fd >= 0);
@@ -287,9 +288,28 @@ static void test_epollerr_drains_tail(bool client_failed) {
     close(surviving[0]);
 }
 
+static void test_probe_prefix(void) {
+    struct io_buffer probe;
+    buffer_init(&probe, VANE_TLS_HANDSHAKE_MAX_SIZE, NULL);
+    probe.prefix = TCP_PROXY_PREFIX;
+    assert(buffer_reserve_tail(&probe, 1U));
+    assert(probe.off == TCP_PROXY_PREFIX && probe.cap == TCP_BUFFER_INITIAL);
+    probe.len = probe.cap - probe.off;
+    memset(probe.data + probe.off, 0x5a, probe.len);
+    assert(buffer_reserve_tail(&probe, probe.max_cap - probe.len));
+    assert(probe.off == TCP_PROXY_PREFIX);
+    assert(probe.cap == probe.max_cap + TCP_PROXY_PREFIX);
+    for (size_t i = 0; i < probe.len; i++)
+        assert(probe.data[probe.off + i] == 0x5a);
+    probe.len = probe.max_cap;
+    assert(!buffer_reserve_tail(&probe, 1U));
+    buffer_release(&probe);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "limit") == 0) test_buffer_limit();
     else {
+        test_probe_prefix();
         test_short_prefix();
         test_probe_transition(false, false, false);
         test_probe_transition(true, false, false);
